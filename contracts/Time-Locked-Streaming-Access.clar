@@ -8,6 +8,12 @@
 (define-constant err-invalid-time-window (err u104))
 (define-constant err-stream-already-exists (err u105))
 
+(define-constant attendance-reward-rate u10)
+(define-constant bonus-threshold-blocks u100)
+(define-constant bonus-multiplier u2)
+(define-constant err-insufficient-points (err u200))
+(define-constant err-invalid-attendance (err u201))
+
 (define-data-var last-token-id uint u0)
 
 (define-map stream-schedules
@@ -208,5 +214,114 @@
             error
             (err u500)
         )
+    )
+)
+
+
+(define-map user-attendance
+    { user: principal, token-id: uint }
+    {
+        total-blocks-attended: uint,
+        last-attendance-block: uint,
+        attendance-sessions: uint,
+        total-points-earned: uint
+    }
+)
+
+(define-map user-point-balance
+    principal
+    { available-points: uint, total-earned: uint, total-spent: uint }
+)
+
+(define-map stream-attendance-stats
+    uint
+    {
+        total-attendees: uint,
+        total-attendance-blocks: uint,
+        peak-concurrent-users: uint,
+        average-session-length: uint
+    }
+)
+
+(define-public (record-attendance (token-id uint))
+    (let (
+        (user tx-sender)
+        (current-block stacks-block-height)
+        (attendance-key { user: user, token-id: token-id })
+        (existing-attendance (default-to 
+            { total-blocks-attended: u0, last-attendance-block: u0, attendance-sessions: u0, total-points-earned: u0 }
+            (map-get? user-attendance attendance-key)
+        ))
+        (current-balance (default-to 
+            { available-points: u0, total-earned: u0, total-spent: u0 }
+            (map-get? user-point-balance user)
+        ))
+    )
+        (asserts! (can-access-stream token-id user) err-stream-not-active)
+        
+        (let (
+            (blocks-attended (+ (get total-blocks-attended existing-attendance) u1))
+            (points-to-award (if (>= blocks-attended bonus-threshold-blocks)
+                (* attendance-reward-rate bonus-multiplier)
+                attendance-reward-rate
+            ))
+            (new-sessions (if (> (- current-block (get last-attendance-block existing-attendance)) u10)
+                (+ (get attendance-sessions existing-attendance) u1)
+                (get attendance-sessions existing-attendance)
+            ))
+        )
+            (map-set user-attendance attendance-key {
+                total-blocks-attended: blocks-attended,
+                last-attendance-block: current-block,
+                attendance-sessions: new-sessions,
+                total-points-earned: (+ (get total-points-earned existing-attendance) points-to-award)
+            })
+            
+            (map-set user-point-balance user {
+                available-points: (+ (get available-points current-balance) points-to-award),
+                total-earned: (+ (get total-earned current-balance) points-to-award),
+                total-spent: (get total-spent current-balance)
+            })
+            
+            (ok points-to-award)
+        )
+    )
+)
+
+(define-public (redeem-points (points-to-spend uint) (reward-description (string-ascii 128)))
+    (let (
+        (user tx-sender)
+        (current-balance (unwrap! (map-get? user-point-balance user) err-insufficient-points))
+    )
+        (asserts! (>= (get available-points current-balance) points-to-spend) err-insufficient-points)
+        
+        (map-set user-point-balance user {
+            available-points: (- (get available-points current-balance) points-to-spend),
+            total-earned: (get total-earned current-balance),
+            total-spent: (+ (get total-spent current-balance) points-to-spend)
+        })
+        
+        (ok true)
+    )
+)
+
+(define-read-only (get-user-points (user principal))
+    (map-get? user-point-balance user)
+)
+
+(define-read-only (get-attendance-record (user principal) (token-id uint))
+    (map-get? user-attendance { user: user, token-id: token-id })
+)
+
+(define-read-only (calculate-engagement-score (user principal) (token-id uint))
+    (match (map-get? user-attendance { user: user, token-id: token-id })
+        attendance
+        (let (
+            (blocks-attended (get total-blocks-attended attendance))
+            (sessions (get attendance-sessions attendance))
+        )
+            (some (/ (* blocks-attended u100) (if (> sessions u0) sessions u1)))
+        )
+        none
     )
 )
