@@ -325,3 +325,100 @@
         none
     )
 )
+
+(define-map gift-history
+    { token-id: uint, gifter: principal }
+    { recipient: principal, gift-block: uint, message: (string-ascii 128) }
+)
+
+(define-map user-gift-stats
+    principal
+    { total-gifts-sent: uint, total-gifts-received: uint, referral-rewards: uint }
+)
+
+(define-map marketplace-listings
+    uint
+    { seller: principal, price: uint, listed-at-block: uint, active: bool }
+)
+
+(define-constant err-listing-not-found (err u300))
+(define-constant err-insufficient-payment (err u301))
+(define-constant err-not-seller (err u302))
+(define-constant err-listing-inactive (err u303))
+(define-constant referral-reward-points u50)
+
+(define-public (gift-stream-access (token-id uint) (recipient principal) (message (string-ascii 128)))
+    (let (
+        (sender tx-sender)
+        (gifter-stats (default-to { total-gifts-sent: u0, total-gifts-received: u0, referral-rewards: u0 }
+            (map-get? user-gift-stats sender)))
+        (recipient-stats (default-to { total-gifts-sent: u0, total-gifts-received: u0, referral-rewards: u0 }
+            (map-get? user-gift-stats recipient)))
+        (current-balance (default-to { available-points: u0, total-earned: u0, total-spent: u0 }
+            (map-get? user-point-balance sender)))
+    )
+        (try! (transfer token-id sender recipient))
+        
+        (map-set gift-history { token-id: token-id, gifter: sender }
+            { recipient: recipient, gift-block: stacks-block-height, message: message })
+        
+        (map-set user-gift-stats sender (merge gifter-stats 
+            { total-gifts-sent: (+ (get total-gifts-sent gifter-stats) u1) }))
+        
+        (map-set user-gift-stats recipient (merge recipient-stats 
+            { total-gifts-received: (+ (get total-gifts-received recipient-stats) u1) }))
+        
+        (map-set user-point-balance sender {
+            available-points: (+ (get available-points current-balance) referral-reward-points),
+            total-earned: (+ (get total-earned current-balance) referral-reward-points),
+            total-spent: (get total-spent current-balance)
+        })
+        
+        (ok true)
+    )
+)
+
+(define-public (list-for-sale (token-id uint) (price uint))
+    (begin
+        (asserts! (is-eq (some tx-sender) (nft-get-owner? streaming-access token-id)) err-not-token-owner)
+        (map-set marketplace-listings token-id {
+            seller: tx-sender,
+            price: price,
+            listed-at-block: stacks-block-height,
+            active: true
+        })
+        (ok true)
+    )
+)
+
+(define-public (purchase-listing (token-id uint))
+    (let (
+        (listing (unwrap! (map-get? marketplace-listings token-id) err-listing-not-found))
+        (seller (get seller listing))
+    )
+        (asserts! (get active listing) err-listing-inactive)
+        (try! (transfer token-id seller tx-sender))
+        (map-set marketplace-listings token-id (merge listing { active: false }))
+        (ok true)
+    )
+)
+
+(define-public (cancel-listing (token-id uint))
+    (let ((listing (unwrap! (map-get? marketplace-listings token-id) err-listing-not-found)))
+        (asserts! (is-eq tx-sender (get seller listing)) err-not-seller)
+        (map-set marketplace-listings token-id (merge listing { active: false }))
+        (ok true)
+    )
+)
+
+(define-read-only (get-gift-history (token-id uint) (gifter principal))
+    (map-get? gift-history { token-id: token-id, gifter: gifter })
+)
+
+(define-read-only (get-user-gift-stats (user principal))
+    (map-get? user-gift-stats user)
+)
+
+(define-read-only (get-marketplace-listing (token-id uint))
+    (map-get? marketplace-listings token-id)
+)
