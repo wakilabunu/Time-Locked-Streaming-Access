@@ -422,3 +422,101 @@
 (define-read-only (get-marketplace-listing (token-id uint))
     (map-get? marketplace-listings token-id)
 )
+
+(define-map user-subscriptions
+    { subscriber: principal, creator: principal }
+    {
+        subscription-tier: uint,
+        auto-renew: bool,
+        consecutive-renewals: uint,
+        last-renewal-block: uint,
+        total-streams-attended: uint,
+        subscription-start-block: uint
+    }
+)
+
+(define-map subscription-tiers
+    { creator: principal, tier-level: uint }
+    { price-points: uint, duration-blocks: uint, tier-name: (string-ascii 32) }
+)
+
+(define-constant err-subscription-not-found (err u400))
+(define-constant err-invalid-tier (err u401))
+(define-constant err-renewal-too-early (err u402))
+(define-constant streak-bonus-threshold u5)
+(define-constant streak-bonus-points u100)
+
+(define-public (create-subscription-tier 
+    (tier-level uint)
+    (price-points uint)
+    (duration-blocks uint)
+    (tier-name (string-ascii 32))
+)
+    (begin
+        (map-set subscription-tiers { creator: tx-sender, tier-level: tier-level }
+            { price-points: price-points, duration-blocks: duration-blocks, tier-name: tier-name })
+        (ok true)
+    )
+)
+
+(define-public (subscribe-to-creator (creator principal) (tier-level uint) (auto-renew bool))
+    (let (
+        (subscriber tx-sender)
+        (tier (unwrap! (map-get? subscription-tiers { creator: creator, tier-level: tier-level }) err-invalid-tier))
+        (current-balance (default-to { available-points: u0, total-earned: u0, total-spent: u0 }
+            (map-get? user-point-balance subscriber)))
+    )
+        (asserts! (>= (get available-points current-balance) (get price-points tier)) err-insufficient-points)
+        
+        (map-set user-point-balance subscriber {
+            available-points: (- (get available-points current-balance) (get price-points tier)),
+            total-earned: (get total-earned current-balance),
+            total-spent: (+ (get total-spent current-balance) (get price-points tier))
+        })
+        
+        (map-set user-subscriptions { subscriber: subscriber, creator: creator }
+            {
+                subscription-tier: tier-level,
+                auto-renew: auto-renew,
+                consecutive-renewals: u1,
+                last-renewal-block: stacks-block-height,
+                total-streams-attended: u0,
+                subscription-start-block: stacks-block-height
+            }
+        )
+        (ok true)
+    )
+)
+
+(define-public (renew-subscription (creator principal))
+    (let (
+        (subscriber tx-sender)
+        (sub (unwrap! (map-get? user-subscriptions { subscriber: subscriber, creator: creator }) err-subscription-not-found))
+        (tier (unwrap! (map-get? subscription-tiers { creator: creator, tier-level: (get subscription-tier sub) }) err-invalid-tier))
+        (current-balance (default-to { available-points: u0, total-earned: u0, total-spent: u0 }
+            (map-get? user-point-balance subscriber)))
+        (new-streak (+ (get consecutive-renewals sub) u1))
+        (bonus-points (if (>= new-streak streak-bonus-threshold) streak-bonus-points u0))
+    )
+        (asserts! (>= (get available-points current-balance) (get price-points tier)) err-insufficient-points)
+        
+        (map-set user-point-balance subscriber {
+            available-points: (+ (- (get available-points current-balance) (get price-points tier)) bonus-points),
+            total-earned: (+ (get total-earned current-balance) bonus-points),
+            total-spent: (+ (get total-spent current-balance) (get price-points tier))
+        })
+        
+        (map-set user-subscriptions { subscriber: subscriber, creator: creator }
+            (merge sub { consecutive-renewals: new-streak, last-renewal-block: stacks-block-height })
+        )
+        (ok new-streak)
+    )
+)
+
+(define-read-only (get-subscription-status (subscriber principal) (creator principal))
+    (map-get? user-subscriptions { subscriber: subscriber, creator: creator })
+)
+
+(define-read-only (get-subscription-tier-info (creator principal) (tier-level uint))
+    (map-get? subscription-tiers { creator: creator, tier-level: tier-level })
+)
